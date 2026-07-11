@@ -108,8 +108,14 @@ class KnowledgeService:
         project, repo = self.repository.resolve_scope(write.scope)
         text = f"{write.title}\n\n{write.content}"
         embedding = self.embeddings.embed(text)
-        item = self.repository.upsert_item(write, status, actor=agent.agent_id, embedding=embedding)
         profile = self.repository.get_active_embedding_profile()
+        legacy_embedding = embedding if profile is None else None
+        item = self.repository.upsert_item(
+            write,
+            status,
+            actor=agent.agent_id,
+            embedding=legacy_embedding,
+        )
         if profile is not None and profile.fingerprint == self.embeddings.fingerprint:
             self.repository.upsert_profile_embedding(
                 item,

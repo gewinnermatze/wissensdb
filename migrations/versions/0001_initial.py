@@ -138,14 +138,25 @@ def upgrade() -> None:
         "updated_by",
     ]:
         op.create_index(f"ix_knowledge_items_{column}", "knowledge_items", [column], unique=False)
-    op.execute(
-        """
-        CREATE INDEX ix_knowledge_items_embedding_hnsw
-        ON knowledge_items
-        USING hnsw (embedding vector_cosine_ops)
-        WHERE embedding IS NOT NULL
-        """
-    )
+    dimension = embedding_dimension()
+    if dimension > 2000:
+        op.execute(
+            f"""
+            CREATE INDEX ix_knowledge_items_embedding_hnsw
+            ON knowledge_items
+            USING hnsw ((embedding::halfvec({dimension})) halfvec_cosine_ops)
+            WHERE embedding IS NOT NULL
+            """
+        )
+    else:
+        op.execute(
+            """
+            CREATE INDEX ix_knowledge_items_embedding_hnsw
+            ON knowledge_items
+            USING hnsw (embedding vector_cosine_ops)
+            WHERE embedding IS NOT NULL
+            """
+        )
 
     op.create_table(
         "project_areas",

@@ -16,6 +16,7 @@ def test_initial_migration_uses_pgvector_and_hypertables():
 
     assert '"embedding", Vector(embedding_dimension())' in text
     assert "USING hnsw (embedding vector_cosine_ops)" in text
+    assert "halfvec({dimension})" in text
     assert "create_hypertable('audit_events', 'created_at'" in text
     assert "create_hypertable('ingestion_runs', 'started_at'" in text
     assert "create_hypertable('agent_events', 'created_at'" in text

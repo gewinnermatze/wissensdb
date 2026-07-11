@@ -236,6 +236,21 @@ def test_automatic_profile_build_is_resumable_and_activates_profile():
     assert session.query(KnowledgeEmbedding).count() == 1
     assert service.ensure_embedding_profile(batch_size=1) == 0
 
+    service.write(
+        KnowledgeWrite(
+            scope=Scope(project="example-project", repo="example-repo", area="backend"),
+            type=KnowledgeType.NOTE,
+            title="Post-activation write",
+            content="New writes use only the active versioned embedding profile.",
+            confidence=0.9,
+            source=KnowledgeSource(source_type="manual_test", source_ref="test-write"),
+        ),
+        agent,
+    )
+    new_item = session.query(KnowledgeItem).filter_by(title="Post-activation write").one()
+    assert new_item.embedding is None
+    assert session.query(KnowledgeEmbedding).filter_by(item_id=new_item.id).count() == 1
+
     result = service.query(
         QueryRequest(
             project="example-project",
