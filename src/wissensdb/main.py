@@ -47,7 +47,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="WissensDB", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="WissensDB", version="0.2.1", lifespan=lifespan)
 
 
 @app.get("/health")

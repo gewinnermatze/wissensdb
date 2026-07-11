@@ -200,10 +200,13 @@ Reranking is optional and transparent. A timeout or provider error falls back
 to the original vector ranking:
 
 ```env
-WISSENSDB_RERANKER_PROVIDER=cohere
-WISSENSDB_RERANKER_MODEL=rerank-v4.0-fast
-WISSENSDB_RERANKER_API_KEY=replace-outside-the-repository
+WISSENSDB_RERANKER_PROVIDER=ollama
+WISSENSDB_RERANKER_MODEL=dengcao/Qwen3-Reranker-4B:Q4_K_M
+WISSENSDB_RERANKER_URL=http://ollama:11434/api/generate
 ```
+
+The Ollama provider applies Qwen3's official yes/no prompt and converts the
+returned token log probabilities into relevance scores.
 
 For another API with the same `query`, `documents`, `top_n` request and
 `results[].index` / `results[].relevance_score` response shape, use provider

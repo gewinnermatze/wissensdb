@@ -2,6 +2,13 @@
 
 All notable changes to WissensDB are documented in this file.
 
+## [0.2.1] - 2026-07-11
+
+### Added
+
+- Native Ollama support for Qwen3 reranker models through `/api/generate`,
+  using the official yes/no prompt and token log probabilities.
+
 ## [0.2.0] - 2026-07-11
 
 ### Added
