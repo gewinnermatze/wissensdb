@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import Depends, FastAPI, HTTPException, status
 from sqlalchemy import text
 
@@ -27,7 +29,25 @@ from wissensdb.schemas import (
 )
 from wissensdb.services import GuardrailError
 
-app = FastAPI(title="WissensDB", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    if project_routing_enabled(settings):
+        routes = load_projects_config(settings).projects.values()
+        database_urls = {route.database_url for route in routes}
+    else:
+        database_urls = {database_url_for_project("", settings)}
+    for database_url in database_urls:
+        session_factory = sessionmaker_for_url(database_url)
+        with session_factory() as session:
+            build_service(session, settings).ensure_embedding_profile(
+                settings.embedding_batch_size
+            )
+    yield
+
+
+app = FastAPI(title="WissensDB", version="0.2.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -47,6 +67,8 @@ def health(settings: Settings = Depends(get_settings)):
             "projects": len(config.projects),
             "embedding_provider": settings.embedding_provider,
             "embedding_dimension": settings.embedding_dimension,
+            "embedding_model": settings.resolved_embedding_model,
+            "reranker_provider": settings.reranker_provider,
         }
 
     session_factory = sessionmaker_for_url(database_url_for_project("", settings))
@@ -76,6 +98,8 @@ def health(settings: Settings = Depends(get_settings)):
             "timescaledb": "timescaledb" in extensions,
             "embedding_provider": settings.embedding_provider,
             "embedding_dimension": settings.embedding_dimension,
+            "embedding_model": settings.resolved_embedding_model,
+            "reranker_provider": settings.reranker_provider,
         }
 
 

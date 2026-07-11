@@ -7,7 +7,8 @@ WissensDB is a small Python/FastAPI service for scoped project knowledge that co
 - `FastAPI` exposes the LAN API for agents.
 - `Typer` provides the `wissensdb` CLI for setup, migrations, scans and admin tasks.
 - `PostgreSQL` stores projects, repos, areas, knowledge items, versions and roles.
-- `pgvector` stores embeddings on `knowledge_items` for scoped semantic retrieval.
+- `pgvector` stores versioned embedding profiles for scoped semantic retrieval.
+- Optional rerankers refine candidates without changing the client API.
 - `TimescaleDB` stores time-series audit, ingestion and agent events as hypertables.
 - Agent access is via Bearer tokens, not direct DB access.
 
@@ -91,7 +92,8 @@ Then start the API:
 docker compose -f docker-compose.prod.yml up -d
 ```
 
-By default the container runs `alembic upgrade head` before starting the API. Set
+By default the container migrates all configured databases, completes any
+required embedding-profile rebuild, and only then starts the API. Set
 `WISSENSDB_RUN_MIGRATIONS=false` if migrations are managed separately.
 
 Check the service:
@@ -158,31 +160,54 @@ OpenAI:
 
 ```env
 WISSENSDB_EMBEDDING_PROVIDER=openai
+WISSENSDB_EMBEDDING_MODEL=text-embedding-3-small
 WISSENSDB_EMBEDDING_DIMENSION=1536
 OPENAI_API_KEY=...
-OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 ```
 
 Ollama on the local network:
 
 ```env
 WISSENSDB_EMBEDDING_PROVIDER=ollama
+WISSENSDB_EMBEDDING_MODEL=nomic-embed-text-v2-moe
 WISSENSDB_EMBEDDING_DIMENSION=768
 WISSENSDB_OLLAMA_URL=http://ollama:11434
-WISSENSDB_OLLAMA_EMBEDDING_MODEL=nomic-embed-text-v2-moe
 ```
 
-`WISSENSDB_EMBEDDING_DIMENSION` must match the selected embedding model before
-the database migration creates `knowledge_items.embedding`. For
-`nomic-embed-text-v2-moe`, keep PostgreSQL/pgvector at `vector(768)`.
+`WISSENSDB_EMBEDDING_DIMENSION` must match the selected embedding model.
+Changing provider, model, or dimension triggers the automatic profile build
+described below; no manual reindex command is required.
 
-When switching an existing database from `hash` to a model-backed provider,
-recompute stored item embeddings after recreating the API container:
+### Automatic model changes and reranking
 
-```bash
-docker compose -f docker-compose.prod.yml --project-name wissensdb exec wissensdb-api \
-  wissensdb reindex repo wissensdb wissensdb --area backend
+Embedding models are tracked as versioned profiles. On container startup,
+WissensDB detects a changed provider, model, or dimension, resumes a complete
+reindex in batches, creates the matching HNSW index, and atomically activates
+the new profile before accepting requests. Existing `/query` and `/items`
+clients do not need to change. Models above 2,000 dimensions use a half-vector
+HNSW expression index while the full vector remains stored.
+
+Configure the desired model with:
+
+```env
+WISSENSDB_EMBEDDING_PROVIDER=ollama
+WISSENSDB_EMBEDDING_MODEL=your-model
+WISSENSDB_EMBEDDING_DIMENSION=2560
+WISSENSDB_EMBEDDING_BATCH_SIZE=50
 ```
+
+Reranking is optional and transparent. A timeout or provider error falls back
+to the original vector ranking:
+
+```env
+WISSENSDB_RERANKER_PROVIDER=cohere
+WISSENSDB_RERANKER_MODEL=rerank-v4.0-fast
+WISSENSDB_RERANKER_API_KEY=replace-outside-the-repository
+```
+
+For another API with the same `query`, `documents`, `top_n` request and
+`results[].index` / `results[].relevance_score` response shape, use provider
+`http` and set `WISSENSDB_RERANKER_URL`.
 
 ### Local Build Or Bundled Database
 

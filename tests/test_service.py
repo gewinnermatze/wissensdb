@@ -9,7 +9,7 @@ from wissensdb.auth import AgentIdentity
 from wissensdb.database import Base
 from wissensdb.embeddings import HashEmbeddingProvider
 from wissensdb.enums import AgentRole, KnowledgeStatus, KnowledgeType
-from wissensdb.models import KnowledgeItem
+from wissensdb.models import EmbeddingProfile, KnowledgeEmbedding, KnowledgeItem
 from wissensdb.repositories import KnowledgeRepository, ScopeError, item_to_snapshot, json_safe
 from wissensdb.schemas import KnowledgeSource, KnowledgeWrite, QueryRequest, Scope
 from wissensdb.services import KnowledgeService
@@ -210,3 +210,38 @@ def test_reindex_scope_recomputes_embeddings_and_versions_items():
     assert reindexed.version == 2
     assert reindexed.embedding != [0.0] * 64
     assert session.execute(text("select count(*) from knowledge_versions")).scalar_one() == 1
+
+
+def test_automatic_profile_build_is_resumable_and_activates_profile():
+    service, session = build_test_service()
+    service.create_project("example-project", "Example Project")
+    service.create_repo("example-project", "example-repo", "Example Repo")
+    agent = AgentIdentity(token="t", agent_id="maintainer", role=AgentRole.MAINTAINER)
+    service.write(
+        KnowledgeWrite(
+            scope=Scope(project="example-project", repo="example-repo", area="backend"),
+            type=KnowledgeType.CODE_MAP,
+            title="Automatic indexing",
+            content="The container builds embedding profiles automatically.",
+            confidence=0.9,
+            source=KnowledgeSource(source_type="code_inspection", source_ref="test"),
+        ),
+        agent,
+    )
+
+    assert service.ensure_embedding_profile(batch_size=1) == 1
+    profile = session.query(EmbeddingProfile).one()
+    assert profile.status == "active"
+    assert profile.dimension == 64
+    assert session.query(KnowledgeEmbedding).count() == 1
+    assert service.ensure_embedding_profile(batch_size=1) == 0
+
+    result = service.query(
+        QueryRequest(
+            project="example-project",
+            repo="example-repo",
+            query="embedding profiles",
+        ),
+        agent,
+    )
+    assert result.hits[0].item.title == "Automatic indexing"

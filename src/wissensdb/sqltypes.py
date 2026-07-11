@@ -14,7 +14,7 @@ class EmbeddingVector(TypeDecorator):
     impl = JSON
     cache_ok = False
 
-    def __init__(self, dimension: int = DEFAULT_EMBEDDING_DIMENSION, **kwargs: Any) -> None:
+    def __init__(self, dimension: int | None = DEFAULT_EMBEDDING_DIMENSION, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.dimension = dimension
 

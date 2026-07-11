@@ -1,3 +1,6 @@
+import hashlib
+
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from wissensdb.auth import AgentIdentity
@@ -5,6 +8,7 @@ from wissensdb.embeddings import EmbeddingProvider
 from wissensdb.enums import HIGH_RISK_TYPES, AgentRole, KnowledgeStatus
 from wissensdb.models import KnowledgeItem
 from wissensdb.repositories import KnowledgeRepository, source_from_item
+from wissensdb.rerankers import NoopReranker, Reranker
 from wissensdb.schemas import KnowledgeOut, KnowledgeWrite, QueryRequest, QueryResponse, Scope
 
 
@@ -17,9 +21,13 @@ class KnowledgeService:
         self,
         repository: KnowledgeRepository,
         embeddings: EmbeddingProvider,
+        reranker: Reranker | None = None,
+        reranker_candidate_limit: int = 30,
     ) -> None:
         self.repository = repository
         self.embeddings = embeddings
+        self.reranker = reranker or NoopReranker()
+        self.reranker_candidate_limit = reranker_candidate_limit
 
     def create_project(self, slug: str, name: str, description: str | None = None):
         try:
@@ -44,16 +52,28 @@ class KnowledgeService:
         agent.require(AgentRole.READER)
         scope = Scope(project=request.project, repo=request.repo, area=request.area)
         project, repo = self.repository.resolve_scope(scope)
+        profile = self.repository.get_active_embedding_profile()
+        if profile is not None and profile.fingerprint != self.embeddings.fingerprint:
+            raise RuntimeError(
+                "configured embedding model is not active; automatic reindex must finish first"
+            )
         query_vector = self.embeddings.embed(request.query)
+        candidate_limit = (
+            min(100, max(request.limit, self.reranker_candidate_limit))
+            if self.reranker.enabled
+            else request.limit
+        )
         vector_hits = self.repository.vector_search(
             project.id,
             repo.id,
             request.area,
             query_vector,
-            request.limit,
+            candidate_limit,
             include_needs_review=request.include_needs_review,
+            profile=profile,
         )
         if vector_hits:
+            vector_hits = self._rerank(request.query, vector_hits, request.limit)
             items = [hit.item for hit in vector_hits]
             score_by_id = {hit.item.id: hit.score for hit in vector_hits}
         else:
@@ -86,8 +106,17 @@ class KnowledgeService:
         agent.require(AgentRole.CONTRIBUTOR)
         status = choose_status(write, agent)
         project, repo = self.repository.resolve_scope(write.scope)
-        embedding = self.embeddings.embed(f"{write.title}\n\n{write.content}")
+        text = f"{write.title}\n\n{write.content}"
+        embedding = self.embeddings.embed(text)
         item = self.repository.upsert_item(write, status, actor=agent.agent_id, embedding=embedding)
+        profile = self.repository.get_active_embedding_profile()
+        if profile is not None and profile.fingerprint == self.embeddings.fingerprint:
+            self.repository.upsert_profile_embedding(
+                item,
+                profile.id,
+                embedding,
+                hashlib.md5(text.encode()).hexdigest(),
+            )
         self.repository.audit(
             "knowledge.upsert",
             agent.agent_id,
@@ -161,6 +190,109 @@ class KnowledgeService:
         )
         self.repository.commit()
         return len(items)
+
+    def ensure_embedding_profile(self, batch_size: int = 50) -> int:
+        """Build and atomically activate the configured model profile.
+
+        Commits every batch so a container restart resumes instead of starting over.
+        This method is intended to run before the API accepts traffic.
+        """
+        self.repository.acquire_reindex_lock()
+        try:
+            profile = self.repository.get_or_create_embedding_profile(
+                self.embeddings.fingerprint,
+                self.embeddings.provider_name,
+                self.embeddings.model_name,
+                self.embeddings.dimension,
+            )
+            active = self.repository.get_active_embedding_profile()
+            if active is not None and active.id == profile.id and profile.status == "active":
+                if not self.repository.list_items_missing_embedding(profile.id, 1):
+                    self._ensure_profile_index(profile.id, profile.dimension)
+                    self.repository.commit()
+                    return 0
+
+            processed = 0
+            while True:
+                items = self.repository.list_items_missing_embedding(profile.id, batch_size)
+                if not items:
+                    break
+                texts = [f"{item.title}\n\n{item.content}" for item in items]
+                vectors = self.embeddings.embed_batch(texts)
+                if len(vectors) != len(items):
+                    raise RuntimeError(
+                        f"embedding provider returned {len(vectors)} vectors for {len(items)} items"
+                    )
+                for item, text, vector in zip(items, texts, vectors, strict=True):
+                    self.repository.upsert_profile_embedding(
+                        item,
+                        profile.id,
+                        vector,
+                        hashlib.md5(text.encode()).hexdigest(),
+                    )
+                processed += len(items)
+                self.repository.refresh_profile_counts(profile)
+                self.repository.commit()
+
+            self.repository.refresh_profile_counts(profile)
+            if profile.indexed_items < profile.total_items:
+                raise RuntimeError(
+                    f"embedding profile incomplete: {profile.indexed_items}/{profile.total_items}"
+                )
+            self._ensure_profile_index(profile.id, profile.dimension)
+            self.repository.activate_embedding_profile(profile)
+            self.repository.audit(
+                "embedding_profile.activate",
+                "container-startup",
+                AgentRole.MAINTAINER,
+                detail={
+                    "profile": profile.fingerprint,
+                    "provider": profile.provider,
+                    "model": profile.model,
+                    "dimension": profile.dimension,
+                    "items": profile.indexed_items,
+                },
+            )
+            self.repository.commit()
+            return processed
+        except Exception as exc:
+            if "profile" in locals():
+                profile.status = "failed"
+                profile.last_error = str(exc)[:2000]
+                self.repository.commit()
+            raise
+        finally:
+            self.repository.release_reindex_lock()
+
+    def _ensure_profile_index(self, profile_id: int, dimension: int) -> None:
+        session = self.repository.session
+        if not session.bind or session.bind.dialect.name != "postgresql":
+            return
+        vector_type = "halfvec" if dimension > 2000 else "vector"
+        index_name = f"ix_knowledge_embeddings_profile_{profile_id}_hnsw"
+        session.execute(
+            text(
+                f"""
+                CREATE INDEX IF NOT EXISTS {index_name}
+                ON knowledge_embeddings
+                USING hnsw ((embedding::{vector_type}({dimension})) {vector_type}_cosine_ops)
+                WHERE profile_id = {int(profile_id)}
+                """
+            )
+        )
+
+    def _rerank(self, query: str, hits, limit: int):
+        if not self.reranker.enabled or len(hits) < 2:
+            return hits[:limit]
+        documents = [f"{hit.item.title}\n\n{hit.item.content}" for hit in hits]
+        try:
+            results = self.reranker.rerank(query, documents, min(limit, len(hits)))
+            valid = [result for result in results if 0 <= result.index < len(hits)]
+            if not valid:
+                return hits[:limit]
+            return [hits[result.index] for result in valid[:limit]]
+        except Exception:
+            return hits[:limit]
 
 
 def choose_status(write: KnowledgeWrite, agent: AgentIdentity) -> KnowledgeStatus:

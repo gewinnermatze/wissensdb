@@ -3,11 +3,19 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from sqlalchemy import bindparam, select, text
+from sqlalchemy import bindparam, delete, func, select, text
 from sqlalchemy.orm import Session
 
 from wissensdb.enums import KnowledgeStatus
-from wissensdb.models import AuditEvent, KnowledgeItem, KnowledgeVersion, Project, Repo
+from wissensdb.models import (
+    AuditEvent,
+    EmbeddingProfile,
+    KnowledgeEmbedding,
+    KnowledgeItem,
+    KnowledgeVersion,
+    Project,
+    Repo,
+)
 from wissensdb.schemas import KnowledgeSource, KnowledgeWrite, Scope
 
 
@@ -31,6 +39,18 @@ class KnowledgeRepository:
         self.session.commit()
         self.session.refresh(project)
         return project
+
+    def acquire_reindex_lock(self) -> None:
+        if self.session.bind and self.session.bind.dialect.name == "postgresql":
+            self.session.execute(
+                text("SELECT pg_advisory_lock(hashtext('wissensdb.embedding.reindex'))")
+            )
+
+    def release_reindex_lock(self) -> None:
+        if self.session.bind and self.session.bind.dialect.name == "postgresql":
+            self.session.execute(
+                text("SELECT pg_advisory_unlock(hashtext('wissensdb.embedding.reindex'))")
+            )
 
     def create_repo(
         self,
@@ -123,7 +143,18 @@ class KnowledgeRepository:
         query_vector: list[float],
         limit: int,
         include_needs_review: bool,
+        profile: EmbeddingProfile | None = None,
     ) -> list[KnowledgeSearchHit]:
+        if profile is not None:
+            return self._profile_vector_search(
+                project_id,
+                repo_id,
+                area,
+                query_vector,
+                limit,
+                include_needs_review,
+                profile,
+            )
         if self.session.bind and self.session.bind.dialect.name == "postgresql":
             return self._postgres_vector_search(
                 project_id,
@@ -140,6 +171,204 @@ class KnowledgeRepository:
             query_vector,
             limit,
             include_needs_review,
+        )
+
+    def _profile_vector_search(
+        self,
+        project_id: int,
+        repo_id: int,
+        area: str | None,
+        query_vector: list[float],
+        limit: int,
+        include_needs_review: bool,
+        profile: EmbeddingProfile,
+    ) -> list[KnowledgeSearchHit]:
+        statuses = [KnowledgeStatus.ACTIVE]
+        if include_needs_review:
+            statuses.append(KnowledgeStatus.NEEDS_REVIEW)
+        if self.session.bind and self.session.bind.dialect.name == "postgresql":
+            status_values = [status.value for status in statuses]
+            area_clause = "AND ki.area = :area" if area else ""
+            vector_type = "halfvec" if profile.dimension > 2000 else "vector"
+            opclass_cast = f"{vector_type}({profile.dimension})"
+            stmt = text(
+                f"""
+                SELECT ki.id,
+                       ke.embedding::{opclass_cast}
+                           <=> CAST(:query_vector AS {opclass_cast}) AS score
+                FROM knowledge_items ki
+                JOIN knowledge_embeddings ke ON ke.item_id = ki.id
+                WHERE ki.project_id = :project_id
+                  AND ki.repo_id = :repo_id
+                  AND ke.profile_id = {int(profile.id)}
+                  AND ki.status IN :statuses
+                  {area_clause}
+                ORDER BY ke.embedding::{opclass_cast} <=> CAST(:query_vector AS {opclass_cast})
+                LIMIT :limit
+                """
+            ).bindparams(bindparam("statuses", expanding=True))
+            rows = self.session.execute(
+                stmt,
+                {
+                    "project_id": project_id,
+                    "repo_id": repo_id,
+                    "area": area,
+                    "statuses": status_values,
+                    "query_vector": vector_literal(query_vector),
+                    "limit": limit,
+                },
+            ).all()
+            items = {item.id: item for item in self.get_items(row.id for row in rows)}
+            return [
+                KnowledgeSearchHit(item=items[row.id], score=float(row.score))
+                for row in rows
+                if row.id in items
+            ]
+
+        stmt = (
+            select(KnowledgeItem, KnowledgeEmbedding.embedding)
+            .join(KnowledgeEmbedding, KnowledgeEmbedding.item_id == KnowledgeItem.id)
+            .where(
+                KnowledgeItem.project_id == project_id,
+                KnowledgeItem.repo_id == repo_id,
+                KnowledgeItem.status.in_(statuses),
+                KnowledgeEmbedding.profile_id == profile.id,
+            )
+        )
+        if area:
+            stmt = stmt.where(KnowledgeItem.area == area)
+        hits = [
+            KnowledgeSearchHit(item=item, score=cosine_distance(query_vector, embedding))
+            for item, embedding in self.session.execute(stmt).all()
+        ]
+        return sorted(hits, key=lambda hit: hit.score if hit.score is not None else 999)[:limit]
+
+    def get_active_embedding_profile(self) -> EmbeddingProfile | None:
+        return self.session.scalar(
+            select(EmbeddingProfile)
+            .where(EmbeddingProfile.status == "active")
+            .order_by(EmbeddingProfile.activated_at.desc())
+        )
+
+    def get_or_create_embedding_profile(
+        self, fingerprint: str, provider: str, model: str, dimension: int
+    ) -> EmbeddingProfile:
+        profile = self.session.scalar(
+            select(EmbeddingProfile).where(EmbeddingProfile.fingerprint == fingerprint)
+        )
+        if profile is None:
+            profile = EmbeddingProfile(
+                fingerprint=fingerprint,
+                provider=provider,
+                model=model,
+                dimension=dimension,
+                status="building",
+                total_items=0,
+                indexed_items=0,
+            )
+            self.session.add(profile)
+            self.session.flush()
+        return profile
+
+    def list_items_missing_embedding(
+        self, profile_id: int, limit: int
+    ) -> list[KnowledgeItem]:
+        if self.session.bind and self.session.bind.dialect.name == "postgresql":
+            rows = self.session.execute(
+                text(
+                    """
+                    SELECT ki.id
+                    FROM knowledge_items ki
+                    LEFT JOIN knowledge_embeddings ke
+                      ON ke.item_id = ki.id AND ke.profile_id = :profile_id
+                    WHERE ki.status IN ('active', 'needs_review')
+                      AND (
+                        ke.id IS NULL
+                        OR ke.content_hash <> md5(ki.title || E'\\n\\n' || ki.content)
+                      )
+                    ORDER BY ki.id
+                    LIMIT :limit
+                    """
+                ),
+                {"profile_id": profile_id, "limit": limit},
+            ).all()
+            return self.get_items(row.id for row in rows)
+        else:
+            items = self.session.scalars(
+                select(KnowledgeItem)
+                .where(
+                    KnowledgeItem.status.in_(
+                        [KnowledgeStatus.ACTIVE, KnowledgeStatus.NEEDS_REVIEW]
+                    )
+                )
+                .order_by(KnowledgeItem.id)
+            ).all()
+            existing_rows = {
+                row.item_id: row.content_hash
+                for row in self.session.scalars(
+                    select(KnowledgeEmbedding).where(
+                        KnowledgeEmbedding.profile_id == profile_id
+                    )
+                ).all()
+            }
+            import hashlib
+
+            return [
+                item
+                for item in items
+                if existing_rows.get(item.id)
+                != hashlib.md5(f"{item.title}\n\n{item.content}".encode()).hexdigest()
+            ][:limit]
+
+    def upsert_profile_embedding(
+        self,
+        item: KnowledgeItem,
+        profile_id: int,
+        embedding: list[float],
+        content_hash: str,
+    ) -> None:
+        row = self.session.scalar(
+            select(KnowledgeEmbedding).where(
+                KnowledgeEmbedding.item_id == item.id,
+                KnowledgeEmbedding.profile_id == profile_id,
+            )
+        )
+        if row is None:
+            self.session.add(
+                KnowledgeEmbedding(
+                    item_id=item.id,
+                    profile_id=profile_id,
+                    embedding=embedding,
+                    content_hash=content_hash,
+                )
+            )
+        else:
+            row.embedding = embedding
+            row.content_hash = content_hash
+
+    def refresh_profile_counts(self, profile: EmbeddingProfile) -> None:
+        profile.total_items = self.session.scalar(
+            select(func.count()).select_from(KnowledgeItem).where(
+                KnowledgeItem.status.in_([KnowledgeStatus.ACTIVE, KnowledgeStatus.NEEDS_REVIEW])
+            )
+        ) or 0
+        profile.indexed_items = self.session.scalar(
+            select(func.count()).select_from(KnowledgeEmbedding).where(
+                KnowledgeEmbedding.profile_id == profile.id
+            )
+        ) or 0
+
+    def activate_embedding_profile(self, profile: EmbeddingProfile) -> None:
+        current = self.get_active_embedding_profile()
+        if current and current.id != profile.id:
+            current.status = "retired"
+        profile.status = "active"
+        profile.activated_at = func.now()
+        profile.last_error = None
+
+    def delete_profile_embeddings(self, profile_id: int) -> None:
+        self.session.execute(
+            delete(KnowledgeEmbedding).where(KnowledgeEmbedding.profile_id == profile_id)
         )
 
     def _postgres_vector_search(
